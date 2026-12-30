@@ -1,0 +1,6 @@
+id=gyeol-flex-nomount
+name=Gyeol Flex (NoMount)
+version=v1.0.0-base2025.10.1901-1b9ba50-nomount.1
+versionCode=10001
+author=nongthaihoang (OMF/CFI), TheSeoo (Gyeol Flex NoMount)
+description=Stealth M3E Gyeol Flex (5-axis VF) via NoMount --global (base: nongthaihoang/custom_font_installer #2025.10.1901@1b9ba50).

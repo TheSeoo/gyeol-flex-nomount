@@ -1,0 +1,165 @@
+#!/system/bin/sh
+# gf-ctl — Gyeol Flex (NoMount --global) Management CLI
+# Usage: gf-ctl [status|rebuild|rules|verify|reset-config|action|log]
+
+set -u
+
+SCRIPT_DIR="${0%/*}"
+if [ -f "${SCRIPT_DIR}/../common.sh" ]; then
+    MODDIR="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd)"
+elif [ -f "/data/adb/modules/gyeol-flex-nomount/common.sh" ]; then
+    MODDIR="/data/adb/modules/gyeol-flex-nomount"
+else
+    echo "gf-ctl: cannot locate module root directory" >&2
+    exit 1
+fi
+
+. "${MODDIR}/common.sh"
+
+cmd_status() {
+    load_config "$MODDIR"
+    select_active_font_source "$MODDIR" >/dev/null 2>&1 || true
+
+    echo "=== Gyeol Flex (NoMount --global) ==="
+    grep -E '^(version|description)=' "${MODDIR}/module.prop" 2>/dev/null || true
+    echo "Config        : ${CONF_FILE}"
+    echo "Font Source   : ${ACTIVE_FONT_KIND:-missing} (${ACTIVE_FONT_SRC:-none})"
+    echo "Options       : SANS=${CFG_SANS} GS=${CFG_GS} KO_FALLBACK=${CFG_KO_FALLBACK} REPLACE_CLOCK=${CFG_REPLACE_CLOCK} KSU_FALLBACK=${CFG_ALLOW_KSU_FALLBACK}"
+    echo "Axes          : wdth=${CFG_UP_WDTH}/${CFG_COND_WDTH} slnt=${CFG_IT_SLNT} ROND=${CFG_UP_ROND}/${CFG_EMPH_ROND} opsz=${CFG_DEF_OPSZ}/${CFG_TXT_OPSZ}"
+    echo "Boot Count    : $(cat "$COUNT_FILE" 2>/dev/null || echo 0)/${MAX_FAILED_BOOTS}"
+
+    if [ -f "$RUNTIME_FILE" ]; then
+        echo "--- Runtime State ---"
+        cat "$RUNTIME_FILE"
+    fi
+
+    echo "--- NoMount Driver ---"
+    if nomount_is_disabled; then
+        echo "NoMount       : DISABLED or ABSENT"
+    else
+        _nm="$(find_nm_bin || true)"
+        if [ -n "$_nm" ] && [ -x "$_nm" ]; then
+            _ver="$("$_nm" version 2>/dev/null | tr -d '\r\n')"
+            echo "NoMount       : ${_ver:-driver not loaded} (${_nm})"
+            if [ -n "$_ver" ]; then
+                _cnt="$("$_nm" rule list --mod="$MOD_ID" 2>/dev/null | wc -l | tr -cd '0-9')"
+                echo "Active Rules  : ${_cnt:-0} rule(s) bound to ${MOD_ID}"
+            fi
+        else
+            echo "NoMount       : nm binary not found"
+        fi
+    fi
+
+    echo "--- Stealth Check ---"
+    _mnt="$(grep -E 'fonts\.xml|font_fallback\.xml|fonts_customization\.xml|Roboto-Regular\.ttf|GoogleSans' /proc/self/mountinfo 2>/dev/null | wc -l | tr -cd '0-9')"
+    echo "Font Mounts   : ${_mnt:-0} (expected: 0 under NoMount)"
+    if [ -d /sdcard/OhMyFont ]; then
+        echo "SDCard Trace  : /sdcard/OhMyFont exists (external/legacy)"
+    else
+        echo "SDCard Trace  : clean (0)"
+    fi
+}
+
+cmd_rules() {
+    if [ -f "${MODDIR}/staged/rules.tsv" ]; then
+        echo "=== Staged Manifest (${MODDIR}/staged/rules.tsv) ==="
+        awk -F'\t' '{ printf "  [%s] %s -> staged/%s\n", $1, $2, $3 }' "${MODDIR}/staged/rules.tsv"
+    else
+        echo "No staged manifest found."
+    fi
+
+    _nm="$(find_nm_bin || true)"
+    if [ -n "$_nm" ] && [ -x "$_nm" ] && "$_nm" version >/dev/null 2>&1; then
+        echo "=== Live Kernel Rules (--mod=${MOD_ID}) ==="
+        "$_nm" rule list --mod="$MOD_ID" 2>/dev/null || true
+    fi
+}
+
+cmd_rebuild() {
+    echo "Rebuilding staged Gyeol Flex XMLs & font..."
+    if rebuild_staged_files "$MODDIR" "live"; then
+        _fc="$(awk -F'\t' '$1=="font"{n++} END{print n+0}' "${MODDIR}/staged/rules.tsv" 2>/dev/null || echo 0)"
+        _xc="$(awk -F'\t' '$1=="xml"{n++} END{print n+0}' "${MODDIR}/staged/rules.tsv" 2>/dev/null || echo 0)"
+        echo "OK: Staged ${_fc} font target(s) + ${_xc} XML target(s)."
+        echo "Reboot required for Zygote to reload updated font config."
+        return 0
+    fi
+    echo "ERROR: Rebuild failed. Check ${LOG_FILE}." >&2
+    return 1
+}
+
+cmd_verify() {
+    _err=0
+    echo "=== Verification ==="
+    if [ ! -s "${MODDIR}/staged/rules.tsv" ]; then
+        echo "[FAIL] staged/rules.tsv missing"
+        return 1
+    fi
+    while IFS='	' read -r _kind _vpath _rel _ref; do
+        [ -n "$_vpath" ] || continue
+        _sp="${MODDIR}/staged/${_rel}"
+        if [ ! -f "$_sp" ]; then
+            echo "[FAIL] missing staged file: $_sp"
+            _err=1
+            continue
+        fi
+        if [ -z "$GF_ROOT" ] && [ -f "$_vpath" ]; then
+            _s1="$(file_sha256 "$_sp" || true)"
+            _s2="$(file_sha256 "$_vpath" || true)"
+            if [ "$_s1" = "$_s2" ]; then
+                echo "[OK]   $_vpath (VFS matches staged)"
+            else
+                echo "[WARN] $_vpath (live differs from staged — reboot needed or standby)"
+            fi
+        else
+            echo "[OK]   staged $_vpath -> $_rel"
+        fi
+    done < "${MODDIR}/staged/rules.tsv"
+    return "$_err"
+}
+
+cmd_reset_config() {
+    ensure_state_dirs
+    if [ -f "$CONF_FILE" ]; then
+        cp -f "$CONF_FILE" "${CONF_FILE}.bak"
+        echo "Backed up previous config to ${CONF_FILE}.bak"
+    fi
+    cp -f "${MODDIR}/config.default.cfg" "$CONF_FILE"
+    chmod 0600 "$CONF_FILE" 2>/dev/null || true
+    echo "Restored default config at ${CONF_FILE}"
+}
+
+cmd_action() {
+    cmd_status
+    echo ""
+    _cur="$(compute_environment_signature "$MODDIR" "cached" 2>/dev/null || true)"
+    _old="$(cat "$SIG_FILE" 2>/dev/null || true)"
+    if [ -n "$_cur" ] && [ "$_cur" != "$_old" ]; then
+        echo "Config or override font changed since last build -> rebuilding now..."
+        cmd_rebuild
+    else
+        echo "Staged files are up to date."
+    fi
+}
+
+cmd_log() {
+    if [ -f "$LOG_FILE" ]; then
+        tail -n 60 "$LOG_FILE"
+    else
+        echo "No log file at ${LOG_FILE}"
+    fi
+}
+
+case "${1:-status}" in
+    status)       cmd_status ;;
+    rebuild)      cmd_rebuild ;;
+    rules)        cmd_rules ;;
+    verify)       cmd_verify ;;
+    reset-config) cmd_reset_config ;;
+    action)       cmd_action ;;
+    log)          cmd_log ;;
+    *)
+        echo "Usage: gf-ctl {status|rebuild|rules|verify|reset-config|action|log}"
+        exit 2
+        ;;
+esac
